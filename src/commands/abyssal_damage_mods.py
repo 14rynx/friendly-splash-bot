@@ -8,7 +8,7 @@ from async_lru import alru_cache
 from discord import Interaction, app_commands
 from discord.ext import commands
 
-from network import get_item_price, get
+from network import get_item_price, get_mutamarket_contracts
 from utils import RelationalSorter, isk, slash_command_error_handler
 from utils import convert
 
@@ -126,8 +126,7 @@ class DamageModSet:
 @alru_cache(ttl=60)
 async def get_abyssals_mutamarket(type_id: int, type_name: str):
     """Fetch all abyssals from a certain type from the mutamarket API"""
-    url = f"https://mutamarket.com/api/modules/type/{type_id}/item-exchange/contracts-only/?region_id=10000002"
-    item_data = await get(url)
+    item_data = await get_mutamarket_contracts(type_id, region_id=10000002)
 
     modules = []
     for item in item_data:
@@ -136,10 +135,6 @@ async def get_abyssals_mutamarket(type_id: int, type_name: str):
 
         if not contract.get("type") == "item_exchange":
             continue
-
-        # Region now in querry parameter
-        # if not contract.get("region_id", 10000002) == 10000002:
-        #     continue
 
         if not contract.get("plex_count", 0) == 0:
             continue
@@ -150,7 +145,7 @@ async def get_abyssals_mutamarket(type_id: int, type_name: str):
         attributes = {a.get("id"): a.get("value") for a in item.get("mutated_attributes", [])}
 
         module = DamageMod(
-            type_id=item.get("mutator_type_id"),
+            type_id=(item.get("type") or {}).get("id", type_id),
             type_name=type_name
         )
 
@@ -256,7 +251,6 @@ def best_sets(
 
 
 async def send_best(interaction, args, unique_mods, repeatable_mods):
-    await interaction.response.defer()
     slots, max_cpu, min_price, max_price, uptime, count, rof_rig, damage_rig = args
 
     # Parse human ISK prices e.g. 1b 1m 100kk

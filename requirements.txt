@@ -1,9 +1,6 @@
-matplotlib
-discord
-yfinance
-asyncio
+discord.py>=2.4
 aiohttp
 certifi
-requests
 async-lru
 aiocache
+matplotlib

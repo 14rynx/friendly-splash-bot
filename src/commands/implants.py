@@ -117,8 +117,6 @@ def combinations(implants):
 
 
 async def send_best(interaction: Interaction, min_price: str, max_price: str, implants):
-    await interaction.response.defer()
-
     min_price = convert(min_price)
     max_price = convert(max_price)
 

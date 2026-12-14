@@ -5,8 +5,9 @@ import random
 import ssl
 import string
 import tarfile
-from datetime import datetime
+from datetime import datetime, UTC
 from io import BytesIO
+from urllib.parse import quote
 
 import aiohttp
 import certifi
@@ -146,7 +147,27 @@ async def id_lookup(string, return_type):
     except ValueError:
         url = 'https://esi.evetech.net/latest/universe/ids/?datasource=tranquility&language=en'
         data = await post(url, json=[string])
-        return max(data[return_type], key=lambda x: x["id"])["id"]
+        if not (matches := data.get(return_type)):
+            raise ValueError(f"Could not find any {return_type} named {string}")
+        return max(matches, key=lambda x: x["id"])["id"]
+
+
+# Entity kind -> (ESI id lookup category, zKillboard modifier)
+ZKILL_ENTITY_KINDS = {
+    "character": ("characters", "characterID"),
+    "corporation": ("corporations", "corporationID"),
+    "alliance": ("alliances", "allianceID"),
+}
+
+
+async def resolve_zkill_entity(name, kind):
+    """Resolves a name or id of a character, corporation or alliance.
+
+    Returns the id and the base zKillboard api url, to which "kills/" or "losses/" can be appended.
+    """
+    category, modifier = ZKILL_ENTITY_KINDS[kind]
+    entity_id = await id_lookup(name.strip(), category)
+    return entity_id, f"https://zkillboard.com/api/{modifier}/{entity_id}/"
 
 
 async def get_hash(kill_id):
@@ -159,35 +180,38 @@ async def get_kill(kill_id, kill_hash):
     return await get(url)
 
 
-async def gather_kills(kills):
-    tasks = [get_kill(*kill) for kill in kills.items()]
-    for task in asyncio.as_completed(tasks):
-        try:
-            result = await task
-            yield result
-        except ValueError:
-            # Skip this one due to ESI Error
-            continue
+def parse_kill_time(kill):
+    return datetime.strptime(kill['killmail_time'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
 
 
 async def get_kill_page(url, page):
-    page_url = f"{url}/page/{page}/"
+    """Gets one page of killmails from a zKillboard api url.
+
+    zKillboard nowadays includes the full killmails in its responses, only entries without them are fetched from ESI.
+    """
+    page_url = f"{url.rstrip('/')}/page/{page}/"
     page_data = await get(page_url)
 
-    # Extract data, which might be differently encoded depending on how zkill does it
-    if type(page_data) is not dict:
-        kills = {kill["killmail_id"]: kill["zkb"]["hash"] for kill in page_data}
-    else:
-        kills = page_data
+    # Older zkill versions returned {kill_id: hash}
+    if isinstance(page_data, dict):
+        page_data = [{"killmail_id": int(k), "zkb": {"hash": h}} for k, h in page_data.items()]
 
-    # Filter out wired kills that do not actually exist
-    kills = {k: h for k, h in kills.items() if h != "CCP VERIFIED"}
+    complete = [k for k in page_data if "killmail_time" in k and "attackers" in k and "victim" in k]
+    missing = [
+        k for k in page_data
+        if k not in complete and k.get("zkb", {}).get("hash") not in (None, "CCP VERIFIED")
+    ]
 
-    return kills
+    fetched = await asyncio.gather(
+        *[get_kill(k["killmail_id"], k["zkb"]["hash"]) for k in missing], return_exceptions=True
+    )
+
+    # Skip kills that could not be fetched due to ESI errors
+    return complete + [k for k in fetched if isinstance(k, dict)], len(page_data)
 
 
 # Function to get all kills from a zkb link in timeframe
-async def fetch_kill_until(url, start):
+async def fetch_kill_until(url, start, max_pages=100):
     """Gets all killmails after a certain timestamp
 
     Parameters
@@ -195,26 +219,24 @@ async def fetch_kill_until(url, start):
     url : str
         The zkillboard.com url to fetch kills from.
     start : datetime
-        The oldest allowed timestamp for a valid killmail.
+        The oldest allowed timestamp for a valid killmail. Naive datetimes are treated as UTC.
     """
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
 
-    reached_end = False
-
-    for page in range(1, 101):
+    for page in range(1, max_pages + 1):
         # Make sure we fetch at most one page per second
-        kill_hashes, _ = await asyncio.gather(get_kill_page(url, page), asyncio.sleep(1))
+        (kills, page_size), _ = await asyncio.gather(get_kill_page(url, page), asyncio.sleep(1))
 
         # Ensure we do not continue after empty response
-        if len(kill_hashes) == 0:
+        if page_size == 0:
             break
 
-        async for kill in gather_kills(kill_hashes):
-            if "killmail_time" in kill:
-                # Check if we can stop
-                time = datetime.strptime(kill['killmail_time'], '%Y-%m-%dT%H:%M:%SZ')
-                if start > time:
-                    reached_end = True
-
+        reached_end = False
+        for kill in kills:
+            if parse_kill_time(kill) < start:
+                reached_end = True
+            else:
                 yield kill
 
         if reached_end:
@@ -351,14 +373,31 @@ async def get_jumps(origin, destination):
     return len(await get(url))
 
 
-async def get_days():
-    url = "https://zkillboard.com/api/history/totals.json"
-    return await get(url)
+async def get_mutamarket_contracts(type_id, region_id=10000002, max_pages=50):
+    """Fetches all abyssal modules of a type that are on item exchange contracts in a region.
 
+    Mutamarket returns cursor paginated results in the format {"data": [...], "meta": {"next_cursor": ...}}.
+    """
+    base_url = f"https://mutamarket.com/api/modules/type/{type_id}/item-exchange/contracts-only/?region_id={region_id}"
 
-async def get_hashes(day):
-    url = f"https://zkillboard.com/api/history/{day}.json"
-    return await get(url)
+    items = []
+    url = base_url
+    for _ in range(max_pages):
+        page = await get(url)
+
+        # Older API versions returned a plain list without pagination
+        if isinstance(page, list):
+            return page
+
+        items.extend(page.get("data", []))
+
+        if not (cursor := (page.get("meta") or {}).get("next_cursor")):
+            break
+        url = f"{base_url}&cursor={quote(cursor)}"
+    else:
+        logger.warning(f"Stopped fetching mutamarket type {type_id} after {max_pages} pages.")
+
+    return items
 
 
 async def get_item_data(type_id):

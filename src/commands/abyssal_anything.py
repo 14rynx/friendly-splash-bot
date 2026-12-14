@@ -3,11 +3,13 @@ import heapq
 import itertools
 import logging
 from collections import defaultdict
+from typing import Optional
 
+from discord import Interaction, app_commands
 from discord.ext import commands
 
-from network import get, get_dogma_attributes, get_item_name
-from utils import convert, command_error_handler, unix_style_arg_parser
+from network import get_dogma_attributes, get_item_name, get_mutamarket_contracts
+from utils import convert, send_long, slash_command_error_handler, unix_style_arg_parser
 
 # Configure the logger
 logger = logging.getLogger('discord.utils')
@@ -238,8 +240,7 @@ class Module:
 
 
 async def get_abyssals(type_id: int):
-    url = f"https://mutamarket.com/api/modules/type/{type_id}/item-exchange/contracts-only/"
-    item_data = await get(url)
+    item_data = await get_mutamarket_contracts(type_id, region_id=10000002)
 
     modules = [Module(json=j) for j in item_data]
 
@@ -403,13 +404,10 @@ def stats_to_str(stats, sign="="):
     return ret
 
 
-@commands.command()
-@command_error_handler
-async def multi(ctx, *args):
+async def multi(interaction: Interaction, modules: str, filters: str = ""):
     """Searches for a set of multiple different abyssals with combined requirements.
     Usage:
-        !multi <list of modules>
-        <list of requirement arguments>
+        /multi modules:<list of modules> filters:<list of requirement arguments>
 
         - Modules can be passed by module ID or by abbreviations
         - Requirements have the following format:
@@ -421,13 +419,17 @@ async def multi(ctx, *args):
 
     # Parse arguments
     try:
-        arguments = unix_style_arg_parser(args)
+        arguments = unix_style_arg_parser(f"{modules} {filters}".split())
         module_ids, stats_min, stats_max, sort_by, largest_first = parse_arguments(arguments)
+        if not module_ids:
+            raise ValueError("No modules given")
     except Exception:
-        await ctx.send("Could not parse arguments!")
+        await interaction.followup.send(
+            "Could not parse arguments! Example: `/multi modules:msb msb filters:--cpu max 200 --hp/s sort desc`"
+        )
         return
     else:
-        await ctx.send(
+        await interaction.followup.send(
             f"Finding combinations for\n"
             f"Min:\n{stats_to_str(stats_min, '>')}"
             f"Max:\n{stats_to_str(stats_max, '<')}"
@@ -453,7 +455,9 @@ async def multi(ctx, *args):
         stat_id = sort_by
 
         def sort_function(combination):
-            stat_value = combine_stats(combination)[stat_id]
+            # Combinations without the stat (e.g. not applicable to these modules) are sorted last
+            if (stat_value := combine_stats(combination).get(stat_id)) is None:
+                return float("-inf")
             return stat_value if largest_first else -stat_value
 
     elif type(sort_by) is tuple:
@@ -464,7 +468,7 @@ async def multi(ctx, *args):
                 if module.type_id == module_id:
                     stat_value = module.calculate_attributes().get(stat_id, 0)
                     return stat_value if largest_first else -stat_value
-                return 0
+            return 0
 
     # Make output
     best_sets = heapq.nlargest(
@@ -485,13 +489,28 @@ async def multi(ctx, *args):
         printable_stats = {k: v for k, v in combine_stats(combination).items() if k in printable_keys}
         stats_body = stats_to_str(printable_stats)
 
-        await ctx.send(
-            f"## Modules\n{module_body}\nStats:\n{stats_body}"
-        )
+        await send_long(interaction, f"## Modules\n{module_body}\nStats:\n{stats_body}")
 
     if not has_set:
-        await ctx.send("No combinations found for these requirements!")
+        await interaction.followup.send("No combinations found for these requirements!")
+
+
+class AbyssalAnythingCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @app_commands.command(
+        name="multi",
+        description="Search for a set of abyssal modules with combined requirements."
+    )
+    @app_commands.describe(
+        modules="Modules by abbreviation or type ID, repeat for multiples (e.g. 'msb msb' or 'mse lse')",
+        filters="Requirements, e.g. '--cpu max 200 --hp/s sort desc' or '--pg only mse max 150' (optional)",
+    )
+    @slash_command_error_handler
+    async def multi(self, interaction: Interaction, modules: str, filters: Optional[str] = None):
+        await multi(interaction, modules, filters or "")
 
 
 async def setup(bot):
-    bot.add_command(multi)
+    await bot.add_cog(AbyssalAnythingCog(bot))

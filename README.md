@@ -20,38 +20,39 @@ Please note that some of these commands are somewhat computationally (or network
 1. Git pull the repo
 2. Install the requirements.txt
 3. Head over to the [Discord Developer Page](https://discord.com/developers/applications) and create an application, then copy the Token from the Bot page
-4. Create a json file with your discord token in the bots directory named 'secrets.json' and cointaining something like this
-    ```json
-    {
-     "TOKEN": "----------YOUR DISCORD TOKEN GOES HERE------------"
-    }
-    ```
-5. run main.py
-6. Invite the bot to your discord server with 52224 as permission in the invite link. 
- It should look something like this: `https://discord.com/api/oauth2/authorize?client_id=___something____&permissions=52224&scope=bot`
+4. Provide the token as the `DISCORD_TOKEN` environment variable, either by copying `.env.example` to `.env` and running `docker compose up -d --build`, or by running `python main.py` from `src/` with the variable set
+5. Invite the bot to your discord server with 52224 as permission in the invite link. 
+ It should look something like this: `https://discord.com/api/oauth2/authorize?client_id=___something____&permissions=52224&scope=bot%20applications.commands`
 
 ### Customization
 
-If you want to remove commands, you can simply remove the files you don't need in `commands/` and restart the bot.
-For adding new ones, use the same structure of function as in the current commands: 
+Commands live in `src/commands/` as discord.py extensions and are enabled in the `extensions` list in `src/main.py`.
+To add a new one, write a Cog with slash commands like the existing ones:
 ```python
-def command_something(arguments: dict, message: DiscordMessage):
-   ...
+class SomethingCog(commands.Cog):
+    @app_commands.command(name="something", description="Does something.")
+    @slash_command_error_handler  # defers the interaction, so answer with interaction.followup.send
+    async def something(self, interaction: Interaction, argument: str):
+        ...
+
+
+async def setup(bot):
+    await bot.add_cog(SomethingCog(bot))
 ```
 
 ## Commands available
 
+All commands are slash commands, Discord shows their arguments and descriptions while typing.
 
-- !killbucket (originally from the Killbucket Discord Bot, with some extra stuff)
-- !!linkkb (originally from the Killbucket Discord Bot)
-- !stonks (originally from the Killbucket Discord Bot, I just always kept it)
-- !teams (originally from the Killbucket Discord Bot, I just always kept it)
-- !roll (given a set of ships, tells you how to roll your wh, and deals with mass already trough or uncertainty)
-- !heat (gives you the best heating layout for some amount of highslots)
-- !blob-factor (the infamous one)
-- !nano-factor
-- !corp-stats (Gives you a quick summary of timezone and size of a corp)
-- !amuets, !ascendancies, !asklepians, !crystals, !snakes, !talismans (gives you pareto-optimal implant sets for a price range, including hardiwirings)
-- !gyros, !magstabs, !entropics, !ballistics, !heatsinks (gives you a pareto optimal set of damage mods with the abyssals currently on contract)
+Enabled by default:
+- /multi (search for combinations of any abyssal modules with combined requirements, e.g. `modules: msb msb` `filters: --cpu max 200 --hp/s sort desc`)
+- /gyros, /magstabs, /entropics, /ballistics, /heatsinks (gives you a pareto optimal set of damage mods with the abyssals currently on contract)
+- /amulets, /ascendancies, /asklepians, /crystals, /halos, /harvests, /hydras, /mimesis, /nirvanas, /nomads, /raptures, /saviors, /snakes, /talismans, /virtues (gives you pareto-optimal implant sets for a price range, including hardwirings)
+- /killbucket (originally from the Killbucket Discord Bot, with some extra stuff)
+- /linkkb (originally from the Killbucket Discord Bot)
+- /blobfactor (the infamous one)
+- /corp (Gives you a quick summary of timezone and size of a corp)
 
-All commands take --help to show their arguments, and a bot takes !help to to show you all commands on that instance of the bot.
+Available, but disabled in `src/main.py`:
+- /heat and /heatshow (gives you the best heating layout for some amount of highslots, and shows the heat of a layout)
+- /roll (given a set of ships, tells you how to roll your wh)

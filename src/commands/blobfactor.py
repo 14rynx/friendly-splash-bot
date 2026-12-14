@@ -1,77 +1,110 @@
+import random
 from datetime import datetime, timedelta, UTC
+from typing import Literal, Optional
 
+from discord import Interaction, app_commands
 from discord.ext import commands
 
-from network import id_lookup, fetch_kill_until
-from utils import unix_style_arg_parser, command_error_handler
+from network import fetch_kill_until, get_character_corporation, resolve_zkill_entity
+from utils import slash_command_error_handler
+
+# Default amount of days to look at per entity kind
+DEFAULT_DAYS = {
+    "character": 180,
+    "corporation": 30,
+    "alliance": 14,
+}
+
+THIRDPARTY_CORPORATION_ID = 98633005
+THIRDPARTY_QUIPS = [
+    "Third parties not included. They were all invited anyway.",
+    "Blob factor adjusted for flexibility, versatility and adaptability.",
+    "Every enemy counted here was just a third party showing up uninvited.",
+    "/ˈprōtēən/ - noun: the fleet that is somehow always the third party.",
+    "AD4PT: adapting to every fight by bringing one more ship than you.",
+    "Results may vary depending on which hole got rolled into today.",
+    "Small gang, as long as you don't count the other small gangs on grid.",
+]
 
 
-@commands.command()
-@command_error_handler
-async def blobfactor(ctx, *args):
-    """
-    !blobfactor <character_name> | <character_id> |
-            -c|--corporation <corporation_name>|<corporation_id>
-            -a|--alliance <alliance_name>|<alliance_id>
-        [-d|--days <days_to_querry> | --alltime]
-    """
-    arguments = unix_style_arg_parser(args)
+async def is_thirdparty(entity_id, kind):  # WTF is this!?
+    if kind == "corporation":
+        return entity_id == THIRDPARTY_CORPORATION_ID
+    if kind == "character":
+        try:
+            return await get_character_corporation(entity_id) == THIRDPARTY_CORPORATION_ID
+        except Exception:
+            return False
+    return False
 
-    # Config
-    character_days = 180
-    corporation_days = 30
-    alliance_days = 14
 
-    if "alliance" in arguments or "a" in arguments:
-        name = " ".join(arguments["a"] if "a" in arguments else arguments["alliance"])
-        id = id_lookup(name, 'alliances')
-        url = f"https://zkillboard.com/api/kills/allianceID/{id}/kills/"
-        days = alliance_days
-    elif "corporation" in arguments or "c" in arguments:
-        name = " ".join(arguments["c"] if "c" in arguments else arguments["corporation"])
-        id = id_lookup(name, 'corporations')
-        url = f"https://zkillboard.com/api/kills/corporationID/{id}/kills/"
-        days = corporation_days
-    else:
-        name = " ".join(arguments[""])
-        id = id_lookup(name, 'characters')
-        url = f"https://zkillboard.com/api/kills/characterID/{id}/kills/"
-        days = character_days
+class BlobfactorCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
 
-    if "days" in arguments:
-        days = int(arguments["days"][0])
-    elif "d" in arguments:
-        days = int(arguments["d"][0])
-
-    until = datetime.now(UTC) - timedelta(days=days)
-
-    if "alltime" in arguments:
-        until = datetime(2003, 5, 6, 0, 0)  # Eve release date
-        days = (datetime.now(UTC) - until).days
-
-    friendlies = []
-    kills = []
-    async for kill in await fetch_kill_until(f"{url}/kills/", until):
-        kills.append(kill)
-        friendlies.extend(kill['attackers'])
-
-    enemies = []
-    losses = []
-    async for loss in await fetch_kill_until(f"{url}/losses/", until):
-        losses.append(loss)
-        enemies.extend(loss['attackers'])
-
-    if "thirdparty" in arguments and arguments["thirdparty"] == ["no"]:  # WTF is this!?
-        friendlies = [f for f in friendlies if "corporation_id" in f and f["corporation_id"] == 98633005]
-        enemies = [e for e in enemies if "corporation_id" in e and e["corporation_id"] != 98633005]
-
-    await ctx.send(
-        f"**{name}'s last {days} days ** (analyzed {len(kills)} kills and {len(losses)} losses) \n"
-        f"Average Pilots on kill: {len(friendlies) / len(kills) :.2f}\n"
-        f"Average Enemies on loss: {len(enemies) / len(losses) :.2f}\n"
-        f"Blob Factor: {len(friendlies) / len(kills) * len(losses) / len(enemies) :.2f}"
+    @app_commands.command(
+        name="blobfactor",
+        description="Compares the fleet sizes on kills and losses of a character, corp or alliance."
     )
+    @app_commands.describe(
+        name="Name or ID of the character, corporation or alliance",
+        kind="What kind of entity the name belongs to (default: character)",
+        days="How many days to look back (default: character 180, corporation 30, alliance 14)",
+        alltime="Look at all kills ever, instead of the last few days (slow!)",
+    )
+    @slash_command_error_handler
+    async def blobfactor(
+            self,
+            interaction: Interaction,
+            name: str,
+            kind: Literal["character", "corporation", "alliance"] = "character",
+            days: Optional[app_commands.Range[int, 1, 3650]] = None,
+            alltime: bool = False,
+    ):
+        try:
+            entity_id, url = await resolve_zkill_entity(name, kind)
+        except ValueError:
+            await interaction.followup.send(f"I'm not sure which {kind} {name} is.")
+            return
+
+        days = days or DEFAULT_DAYS[kind]
+        until = datetime.now(UTC) - timedelta(days=days)
+
+        if alltime:
+            until = datetime(2003, 5, 6, tzinfo=UTC)  # Eve release date
+            days = (datetime.now(UTC) - until).days
+
+        friendlies = 0
+        kills = 0
+        async for kill in fetch_kill_until(f"{url}kills/", until):
+            kills += 1
+            friendlies += len(kill['attackers'])
+
+        enemies = 0
+        losses = 0
+        async for loss in fetch_kill_until(f"{url}losses/", until):
+            losses += 1
+            enemies += len(loss['attackers'])
+
+        if kills == 0 or losses == 0:
+            await interaction.followup.send(
+                f"**{name}'s last {days} days** had {kills} kills and {losses} losses, "
+                f"which is not enough to calculate a blob factor."
+            )
+            return
+
+        message = (
+            f"**{name}'s last {days} days** (analyzed {kills} kills and {losses} losses)\n"
+            f"Average Pilots on kill: {friendlies / kills:.2f}\n"
+            f"Average Enemies on loss: {enemies / losses:.2f}\n"
+            f"Blob Factor: {friendlies / kills * losses / enemies:.2f}"
+        )
+
+        if await is_thirdparty(entity_id, kind):
+            message += f"\n*{random.choice(THIRDPARTY_QUIPS)}*"
+
+        await interaction.followup.send(message)
 
 
 async def setup(bot):
-    bot.add_command(blobfactor)
+    await bot.add_cog(BlobfactorCog(bot))

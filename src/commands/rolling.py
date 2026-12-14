@@ -1,8 +1,10 @@
+import asyncio
 import math
 
+from discord import Interaction, app_commands
 from discord.ext import commands
 
-from utils import convert, unix_style_arg_parser, command_error_handler
+from utils import convert, send_long, slash_command_error_handler
 
 
 class State:
@@ -164,29 +166,63 @@ def metasolver(state):
     return False, []
 
 
-@commands.command()
-@command_error_handler
-async def roll(ctx, *args):
-    """
-    !roll <wh_nominal_mass>
-        --<Ship_name>|-<ship_letter> <mass1> [<mass2>, ...]
-        [--<ship_name_2>| ...]*
-    """
+def parse_ships(ships):
+    """Parses ships in the format "Onyx 320m 220m, Phobos 300m" into a list of Ships."""
+    parsed = []
+    for group in ships.split(","):
+        tokens = group.split()
+        if not tokens:
+            continue
 
-    arguments = unix_style_arg_parser(args)
+        # Trailing tokens that are numbers are the mass options, the rest is the name
+        masses = []
+        while tokens:
+            try:
+                masses.insert(0, convert(tokens[-1]))
+            except ValueError:
+                break
+            tokens.pop()
 
-    wh = State(
-        convert(arguments[""][0]),  # already_through_min=2800, already_through_max=2800),
-        [Ship(name, [convert(v) for v in values]) for name, values in arguments.items() if name != ""]
+        if not masses:
+            raise ValueError(f"No masses given for {group.strip()}")
+
+        parsed.append(Ship(" ".join(tokens) or f"Ship {len(parsed) + 1}", masses))
+
+    if not parsed:
+        raise ValueError("No ships given")
+    return parsed
+
+
+class RollingCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @app_commands.command(
+        name="roll",
+        description="Tells you how to roll a wormhole with a given set of ships."
     )
+    @app_commands.describe(
+        wh_mass="Nominal mass of the wormhole, e.g. 3b or 2000m",
+        ships="Ships with their mass options (e.g. cold and hot), e.g. 'Onyx 320m 220m, Phobos 300m'",
+    )
+    @slash_command_error_handler
+    async def roll(self, interaction: Interaction, wh_mass: str, ships: str):
+        try:
+            wh = State(convert(wh_mass), parse_ships(ships))
+        except ValueError as e:
+            await interaction.followup.send(
+                f"Could not parse arguments ({e})! Example: `/roll wh_mass:3b ships:Onyx 320m 220m, Phobos 300m`"
+            )
+            return
 
-    works, path = metasolver(wh)
+        # The solver is cpu bound, run it outside the event loop to keep the bot responsive
+        works, path = await asyncio.to_thread(metasolver, wh)
 
-    if works:
-        await ctx.send("**It works, as following**\n" + print_path(path))
-    else:
-        await ctx.send("**Rolling like this is not possible.**")
+        if works:
+            await send_long(interaction, "**It works, as following**\n" + print_path(path))
+        else:
+            await interaction.followup.send("**Rolling like this is not possible.**")
 
 
 async def setup(bot):
-    bot.add_command(roll)
+    await bot.add_cog(RollingCog(bot))

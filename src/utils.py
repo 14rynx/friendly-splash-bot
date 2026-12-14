@@ -113,34 +113,60 @@ def unix_style_arg_parser(args, separator=" ", letter_argument="-", word_argumen
     return arguments
 
 
-def command_error_handler(func):
-    """Decorator for handling bot command logging and exceptions."""
+DISCORD_MESSAGE_LIMIT = 2000
 
-    @functools.wraps(func)
-    async def wrapper(*args, **kwargs):
-        ctx = args[0]
-        logger.info(f"{ctx.author.name} used !{func.__name__}")
 
-        try:
-            return await func(*args, **kwargs)
-        except Exception as e:
-            logger.error(f"Error in !{func.__name__} command: {e}", exc_info=True)
-            await ctx.send(f"An error occurred in !{func.__name__}.")
+def split_message(text, limit=DISCORD_MESSAGE_LIMIT):
+    """Splits a text into chunks below Discords message size limit, preferring to split at newlines."""
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        # Hard split lines that are too long on their own
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
 
-    return wrapper
+        if current and len(current) + 1 + len(line) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def send_long(interaction, text, **kwargs):
+    """Sends a possibly long text as one or multiple followup messages."""
+    for chunk in split_message(text):
+        await interaction.followup.send(chunk, **kwargs)
 
 
 def slash_command_error_handler(func):
-    """Decorator for handling bot command logging and exceptions."""
+    """Decorator for handling slash command logging and exceptions.
+
+    Defers the interaction right away, since Discord only allows 3 seconds for the first response
+    and most commands need to fetch data before they can answer. Responses must use interaction.followup.
+    """
 
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
         cls, interaction, *arguments = args
-        logger.info(f"{interaction.user.name} used !{func.__name__} {arguments} {kwargs}")
+        logger.info(f"{interaction.user.name} used /{func.__name__} {arguments} {kwargs}")
 
         try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
             return await func(*args, **kwargs)
         except Exception as e:
-            logger.error(f"Error in !{func.__name__} command: {e}", exc_info=True)
+            logger.error(f"Error in /{func.__name__} command: {e}", exc_info=True)
+            try:
+                await interaction.followup.send(f"An error occurred in /{func.__name__}.")
+            except Exception:
+                pass
 
     return wrapper

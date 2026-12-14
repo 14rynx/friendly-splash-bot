@@ -1,56 +1,56 @@
 import asyncio
-import ssl
 from datetime import datetime, timedelta, UTC
 
-import aiohttp
-import certifi
+from discord import Interaction, app_commands
 from discord.ext import commands
 
-from network import id_lookup, fetch_kill_until, get_character_corporation, get_corp_name, get_corp_member_count
-from utils import command_error_handler
+from network import (
+    fetch_kill_until, get_character_corporation, get_corp_member_count, get_corp_name, parse_kill_time,
+    resolve_zkill_entity,
+)
+from utils import slash_command_error_handler
+
+NANO_TYPE_IDS = {1242, 14127, 2603, 2605, 15813, 21500, 5599}  # All types of Nanofiber Internal Structure
+POLYCARBON_TYPE_IDS = {31177, 31183, 31179, 31185, 26070, 26312}  # All types of Polycarbons
 
 
-async def get_corp_statistics(corporation_id):
+async def safe_character_corporation(character_id):
+    try:
+        return await get_character_corporation(character_id)
+    except ValueError:
+        # Deleted / biomassed characters
+        return None
+
+
+async def get_corp_statistics(corporation_id, url):
     days = 30
+    until = datetime.now(UTC) - timedelta(days=days)
 
     # Gather Data from API
-    url = f"https://zkillboard.com/api/kills/corporationID/{corporation_id}"
-    kills = await fetch_kill_until(f"{url}/kills/", datetime.now(UTC) - timedelta(days=days))
-    losses = await fetch_kill_until(f"{url}/losses/", datetime.now(UTC) - timedelta(days=days))
+    kills = [k async for k in fetch_kill_until(f"{url}kills/", until)]
+    losses = [k async for k in fetch_kill_until(f"{url}losses/", until)]
 
     # Count Friendlies
-    friendlies = 0
-    for kill in kills:
-        friendlies += len(kill['attackers'])
-    avg_friendlies = friendlies / (len(kills)) if len(kills) > 0 else 1
+    friendlies = sum(len(kill['attackers']) for kill in kills)
+    avg_friendlies = friendlies / len(kills) if kills else 1
 
     # Count Enemies
-    enemies = 0
-    for loss in losses:
-        enemies += len(loss['attackers'])
-    avg_enemies = enemies / (len(losses)) if len(losses) > 0 else 1
+    enemies = sum(len(loss['attackers']) for loss in losses)
+    avg_enemies = enemies / len(losses) if losses else 1
 
     # Count Nanos / Polys
     nanos = 0
     for loss in losses:
-        for item in loss['victim']['items']:
-            if item["item_type_id"] in [1242, 14127, 2603, 2605, 15813, 21500,
-                                        5599]:  # All types of Nanofiber Internal Structure
+        for item in loss['victim'].get('items', []):
+            if item["item_type_id"] in NANO_TYPE_IDS | POLYCARBON_TYPE_IDS:
                 nanos += 1
-            if item["item_type_id"] in [31177, 31183, 31179, 31185, 26070, 26312]:  # All types of Polycarbons
-                nanos += 1
-    avg_nanos = nanos / (len(losses)) if len(losses) > 0 else 0
+    avg_nanos = nanos / len(losses) if losses else 0
 
-    # Map Kills by hour of day
+    # Count on how many different days there was activity in each hour of the day
     hour_map = {}
     for item in kills + losses:
-        if "killmail_time" in item:
-            date = datetime.strptime(item['killmail_time'], '%Y-%m-%dT%H:%M:%SZ')
-            if date.hour in hour_map:
-                if not date.day in hour_map[date.hour]:
-                    hour_map[date.hour].append(date.isoformat())
-            else:
-                hour_map.update({date.hour: [date.isoformat()]})
+        date = parse_kill_time(item)
+        hour_map.setdefault(date.hour, set()).add(date.date())
 
     # Filter for active hours
     activity = [len(hour_map.get(hour, [])) for hour in range(24)]
@@ -103,30 +103,44 @@ async def get_corp_statistics(corporation_id):
         if "character_id" in loss['victim']:
             character_set.add(loss['victim']["character_id"])
 
-    ssl_context = ssl.create_default_context(cafile=certifi.where())
-    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_context)) as session:
-        # Count characters that are in this corp
-        tasks = [get_character_corporation(character, session) for character in character_set]
-        character_corps = await asyncio.gather(*tasks)
-        active_characters = sum([1 for c in character_corps if (c == corporation_id)])
+    # Count characters that are in this corp
+    character_corps = await asyncio.gather(*[safe_character_corporation(c) for c in character_set])
+    active_characters = sum(1 for c in character_corps if c == corporation_id)
 
-        name = await get_corp_name(corporation_id, session)
-        total_characters = await get_corp_member_count(corporation_id, session)
-    return f"**{name}'s last {days} Days** \n Timezone: {timezone_string} \n Active Characters: {active_characters}/{total_characters} \n Average Nanos on Ships: {avg_nanos:.2f}\n Average Fleet Size on Killmail: {avg_friendlies:.2f} \n Average Enemy Fleet Size on Killmail: {avg_enemies:.2f} \n Blob Factor: {avg_friendlies / avg_enemies:.2f}"
+    name, total_characters = await asyncio.gather(
+        get_corp_name(corporation_id), get_corp_member_count(corporation_id)
+    )
+
+    return (
+        f"**{name}'s last {days} Days**\n"
+        f"Timezone: {timezone_string}\n"
+        f"Active Characters: {active_characters}/{total_characters}\n"
+        f"Average Nanos on Ships: {avg_nanos:.2f}\n"
+        f"Average Fleet Size on Killmail: {avg_friendlies:.2f}\n"
+        f"Average Enemy Fleet Size on Killmail: {avg_enemies:.2f}\n"
+        f"Blob Factor: {avg_friendlies / avg_enemies:.2f}"
+    )
 
 
-@commands.command()
-@command_error_handler
-async def corp(ctx, *args):
-    """
-    !corp <corporation_name> | <corporation_id>
-    """
-    name = " ".join(args)
-    id = id_lookup(name, 'corporations')
+class CorpCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
 
-    response = await get_corp_statistics(id)
-    await ctx.send(response)
+    @app_commands.command(
+        name="corp",
+        description="Shows timezone, activity and fleet size statistics of a corporation over the last 30 days."
+    )
+    @app_commands.describe(name="Name or ID of the corporation")
+    @slash_command_error_handler
+    async def corp(self, interaction: Interaction, name: str):
+        try:
+            corporation_id, url = await resolve_zkill_entity(name, "corporation")
+        except ValueError:
+            await interaction.followup.send(f"I'm not sure which corporation {name} is.")
+            return
+
+        await interaction.followup.send(await get_corp_statistics(corporation_id, url))
 
 
 async def setup(bot):
-    bot.add_command(corp)
+    await bot.add_cog(CorpCog(bot))

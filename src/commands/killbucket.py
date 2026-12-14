@@ -1,12 +1,15 @@
-import datetime
 import random
+from datetime import datetime, timedelta, UTC
+from io import BytesIO
+from typing import Literal, Optional
 
 import discord
-import matplotlib.pyplot as plt
+from discord import Interaction, app_commands
 from discord.ext import commands
+from matplotlib.figure import Figure
 
-from network import fetch_kill_until, id_lookup
-from utils import unix_style_arg_parser, command_error_handler
+from network import fetch_kill_until, resolve_zkill_entity
+from utils import slash_command_error_handler
 
 
 def start_phrase_generator(group):
@@ -199,119 +202,114 @@ async def gather_buckets(zkill_url, end_date, aggregate):
 
     return buckets
 
+PLOT_COLOR = 'darkgray'
 
-async def make_plot(kill_buckets, title):
-    plt.bar(kill_buckets.keys(), kill_buckets.values(), align='center', alpha=0.5, color=color)
-    plt.ylabel('Number of Kills')
-    plt.title(title, color=color)
-    fig1 = plt.gcf()
-
-    fig1.savefig(fname='plot.png', transparent=True)
-    plt.clf()
+# Default amount of days to look at per entity kind
+DEFAULT_DAYS = {
+    "character": 180,
+    "corporation": 30,
+    "alliance": 14,
+}
 
 
-@commands.command()
-@command_error_handler
-async def killbucket(ctx, *args):
-    """
-    **Calculates buckets based on recent amount of Pilots involved in Killmails:**
-    - For Characters         180 Days
-    - For Corporations        30 Days
-    - For Alliances           14 Days
-    **And then assigns them into groups:**
-    - For Small Gang     1 -   9 pilots
-    - For Mid Gang     10 - 29 pilots
-    - For Blob              30 +      pilots
-     **Usage:**
-    !killbucket
-    <character_name>|<character_id> |
-    -c|--corporation <corporation_name>|<corporation_id>
-    -a|--alliance <alliance_name>|<alliance_id>
-     [-d|--days <days_to_querry> | --alltime]
-    """
-    arguments = unix_style_arg_parser(args)
+def make_plot(kill_buckets, title):
+    """Renders the bucket bar chart into a png file in memory."""
+    figure = Figure()
+    axes = figure.subplots()
+    axes.bar(kill_buckets.keys(), kill_buckets.values(), align='center', alpha=0.5, color=PLOT_COLOR)
+    axes.set_ylabel('Number of Kills', color=PLOT_COLOR, weight='bold')
+    axes.set_title(title, color=PLOT_COLOR, weight='bold')
+    axes.tick_params(colors=PLOT_COLOR)
+    for spine in axes.spines.values():
+        spine.set_edgecolor(PLOT_COLOR)
 
-    # Config
-    character_days = 180
-    corporation_days = 30
-    alliance_days = 14
+    buffer = BytesIO()
+    figure.savefig(buffer, format='png', transparent=True)
+    buffer.seek(0)
+    return buffer
 
-    if "alliance" in arguments or "a" in arguments:
-        name = " ".join(arguments["a"] if "a" in arguments else arguments["alliance"])
-        id = await id_lookup(name, 'alliances')
-        aggregate = id
-        querry = "allianceID"
-        group = True
-        days = alliance_days
 
-    elif "corporation" in arguments or "c" in arguments:
-        name = " ".join(arguments["c"] if "c" in arguments else arguments["corporation"])
-        id = await id_lookup(name, 'corporations')
-        group = True
-        aggregate = id
-        querry = "corporationID"
-        days = corporation_days
+class KillbucketCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
 
-    else:
-        name = " ".join(arguments[""])
-        id = await id_lookup(name, 'characters')
-        group = False
-        aggregate = None
-        querry = "characterID"
-        days = character_days
-
-    if "days" in arguments:
-        days = int(arguments["days"][0])
-    elif "d" in arguments:
-        days = int(arguments["d"][0])
-
-    until = datetime.datetime.utcnow() - datetime.timedelta(days=days)
-
-    if "alltime" in arguments:
-        until = datetime.datetime(2003, 5, 6, 0, 0)  # Eve release date
-        days = (datetime.datetime.utcnow() - until).days
-
-    await ctx.send(start_phrase_generator(group) + '\n This might take a minute...')
-
-    kill_buckets = await gather_buckets(
-        f"https://zkillboard.com/api/kills/{querry}/{id}/kills/",
-        until,
-        aggregate=aggregate
+    @app_commands.command(
+        name="killbucket",
+        description="Shows how many pilots are usually involved on the kills of a character, corp or alliance."
     )
-
-    await make_plot(
-        kill_buckets,
-        f"Involved Pilots per KM for {name} in the past {days} days{' (per individual pilot)' if group else ''}"
+    @app_commands.describe(
+        name="Name or ID of the character, corporation or alliance",
+        kind="What kind of entity the name belongs to (default: character)",
+        days="How many days to look back (default: character 180, corporation 30, alliance 14)",
+        alltime="Look at all kills ever, instead of the last few days (slow!)",
     )
+    @slash_command_error_handler
+    async def killbucket(
+            self,
+            interaction: Interaction,
+            name: str,
+            kind: Literal["character", "corporation", "alliance"] = "character",
+            days: Optional[app_commands.Range[int, 1, 3650]] = None,
+            alltime: bool = False,
+    ):
+        """
+        **Calculates buckets based on recent amount of Pilots involved in Killmails:**
+        - For Characters         180 Days
+        - For Corporations        30 Days
+        - For Alliances           14 Days
+        **And then assigns them into groups:**
+        - For Small Gang     1 -   9 pilots
+        - For Mid Gang     10 - 29 pilots
+        - For Blob              30 +      pilots
+        """
+        group = kind != "character"
 
-    await ctx.send(
-        file=discord.File('plot.png'),
-        content=judgment_phrase_generator(name, id, kill_buckets, days, group)
+        try:
+            entity_id, url = await resolve_zkill_entity(name, kind)
+        except ValueError:
+            await interaction.followup.send(f"I'm not sure which {kind} {name} is.")
+            return
+
+        days = days or DEFAULT_DAYS[kind]
+        until = datetime.now(UTC) - timedelta(days=days)
+
+        if alltime:
+            until = datetime(2003, 5, 6, tzinfo=UTC)  # Eve release date
+            days = (datetime.now(UTC) - until).days
+
+        await interaction.followup.send(start_phrase_generator(group) + '\n This might take a minute...')
+
+        kill_buckets = await gather_buckets(
+            f"{url}kills/",
+            until,
+            aggregate=entity_id if group else None
+        )
+
+        plot = make_plot(
+            kill_buckets,
+            f"Involved Pilots per KM for {name} in the past {days} days{' (per individual pilot)' if group else ''}"
+        )
+
+        await interaction.followup.send(
+            content=judgment_phrase_generator(name, entity_id, kill_buckets, days, group),
+            file=discord.File(plot, filename="killbucket.png"),
+        )
+
+    @app_commands.command(
+        name="linkkb",
+        description="Links the zKillboard page of a character."
     )
+    @app_commands.describe(name="Name or ID of the character")
+    @slash_command_error_handler
+    async def linkkb(self, interaction: Interaction, name: str):
+        try:
+            entity_id, _ = await resolve_zkill_entity(name, "character")
+        except ValueError:
+            await interaction.followup.send('I\'m not sure who that is')
+            return
 
-
-@commands.command()
-@command_error_handler
-async def linkkb(ctx, *args):
-    """
-    !linkkb <character_name>|<character_id>
-    """
-    try:
-        await ctx.send(f"https://zkillboard.com/character/{id_lookup(' '.join(*args), 'characters')}/")
-    except ValueError:
-        await ctx.send('I\'m not sure who that is')
-
-
-plt.rcdefaults()
-color = 'darkgray'
-plt.rc('font', weight='bold')
-plt.rcParams['text.color'] = color
-plt.rcParams['axes.labelcolor'] = color
-plt.rcParams['xtick.color'] = color
-plt.rcParams['ytick.color'] = color
-plt.rc('axes', edgecolor=color)
+        await interaction.followup.send(f"https://zkillboard.com/character/{entity_id}/")
 
 
 async def setup(bot):
-    bot.add_command(killbucket)
-    bot.add_command(linkkb)
+    await bot.add_cog(KillbucketCog(bot))
