@@ -48,7 +48,7 @@ class BlobfactorCog(commands.Cog):
     )
     @app_commands.describe(
         name="Name or ID of the character, corporation or alliance",
-        kind="What kind of entity the name belongs to (default: character)",
+        kind="Only needed if the name is ambiguous (default: character, then corporation, then alliance)",
         days="How many days to look back (default: character 180, corporation 30, alliance 14)",
         alltime="Look at all kills ever, instead of the last few days (slow!)",
     )
@@ -57,14 +57,14 @@ class BlobfactorCog(commands.Cog):
             self,
             interaction: Interaction,
             name: str,
-            kind: Literal["character", "corporation", "alliance"] = "character",
+            kind: Optional[Literal["character", "corporation", "alliance"]] = None,
             days: Optional[app_commands.Range[int, 1, 3650]] = None,
             alltime: bool = False,
     ):
         try:
-            entity_id, url = await resolve_zkill_entity(name, kind)
+            entity_id, kind, name, url = await resolve_zkill_entity(name, kind)
         except ValueError:
-            await interaction.followup.send(f"I'm not sure which {kind} {name} is.")
+            await interaction.followup.send(f"I'm not sure who or what {name} is.")
             return
 
         days = days or DEFAULT_DAYS[kind]

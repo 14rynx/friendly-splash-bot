@@ -134,7 +134,7 @@ class CorpCog(commands.Cog):
     @slash_command_error_handler
     async def corp(self, interaction: Interaction, name: str):
         try:
-            corporation_id, url = await resolve_zkill_entity(name, "corporation")
+            corporation_id, _, _, url = await resolve_zkill_entity(name, "corporation")
         except ValueError:
             await interaction.followup.send(f"I'm not sure which corporation {name} is.")
             return

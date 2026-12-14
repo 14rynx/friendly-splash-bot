@@ -96,30 +96,33 @@ async def post(url, **kwargs) -> dict:
                 error_limit = 100
 
         async with esi_semaphore:
-            async with session.post(url, **kwargs) as response:
+            for attempt in range(5):
+                async with session.post(url, **kwargs) as response:
 
-                # Fetch delay of lowest error limit
-                if "esi.evetech.net" in url:
-                    if (
-                            current_error_limit := int(
-                                response.headers.get("X-Esi-Error-Limit-Remain", 100))) < error_limit:
-                        error_limit = current_error_limit
-                        error_delay = int(response.headers.get("X-Esi-Error-Limit-Reset", 0))
+                    # Fetch delay of lowest error limit
+                    if "esi.evetech.net" in url:
+                        if (
+                                current_error_limit := int(
+                                    response.headers.get("X-Esi-Error-Limit-Remain", 100))) < error_limit:
+                            error_limit = current_error_limit
+                            error_delay = int(response.headers.get("X-Esi-Error-Limit-Reset", 0))
 
-                for attempt in range(10):
                     if response.status == 200:
                         try:
                             return await response.json(content_type=None)
                         except Exception as e:
                             logger.error(f"Error {e} with ESI {response.status}: {await response.text()}")
+                    elif 400 <= response.status <= 499:
+                        # Client errors (e.g. unknown ids) will not get better by retrying
+                        raise ValueError(f"Url {url} got {response.status} with text {await response.text()}")
                     else:
                         logger.error(f"Error with ESI {response.status}: {await response.text()}")
 
-                    if error_limit < 1:
-                        await asyncio.sleep(error_delay)
-                        error_limit = 100
-                    await asyncio.sleep(0.25 * (attempt + 1) ** 3)  # Cubic Backoff on Error
-                raise ValueError(f"Could not fetch data from ESI!")
+                if error_limit < 1:
+                    await asyncio.sleep(error_delay)
+                    error_limit = 100
+                await asyncio.sleep(0.25 * (attempt + 1) ** 3)  # Cubic Backoff on Error
+            raise ValueError(f"Could not fetch data from ESI!")
 
 
 @cached()
@@ -152,7 +155,7 @@ async def id_lookup(string, return_type):
         return max(matches, key=lambda x: x["id"])["id"]
 
 
-# Entity kind -> (ESI id lookup category, zKillboard modifier)
+# Entity kind -> (ESI id lookup category, zKillboard modifier), in order of priority for automatic detection
 ZKILL_ENTITY_KINDS = {
     "character": ("characters", "characterID"),
     "corporation": ("corporations", "corporationID"),
@@ -160,14 +163,57 @@ ZKILL_ENTITY_KINDS = {
 }
 
 
-async def resolve_zkill_entity(name, kind):
-    """Resolves a name or id of a character, corporation or alliance.
+@cached()
+async def find_zkill_entity(name, kind=None):
+    """Finds a character, corporation or alliance by name or id.
 
-    Returns the id and the base zKillboard api url, to which "kills/" or "losses/" can be appended.
+    If no kind is given, it is detected automatically, preferring characters over corporations over alliances.
+    Returns (id, kind, name).
+
+    Raises
+    ------
+    ValueError:
+        If nothing (of the given kind) matches.
     """
-    category, modifier = ZKILL_ENTITY_KINDS[kind]
-    entity_id = await id_lookup(name.strip(), category)
-    return entity_id, f"https://zkillboard.com/api/{modifier}/{entity_id}/"
+    allowed_kinds = [kind] if kind else list(ZKILL_ENTITY_KINDS)
+    text = name.strip()
+
+    if text.isdigit():
+        # Ids are unique across characters, corporations and alliances, so ESI can tell the kind
+        url = 'https://esi.evetech.net/latest/universe/names/?datasource=tranquility'
+        try:
+            data = await post(url, json=[int(text)])
+        except ValueError:
+            data = []  # ESI answers 404 for ids that do not exist
+        for entry in data:
+            if entry.get("category") in allowed_kinds:
+                return entry["id"], entry["category"], entry["name"]
+    else:
+        url = 'https://esi.evetech.net/latest/universe/ids/?datasource=tranquility&language=en'
+        data = await post(url, json=[text])
+
+        # ESI also returns loose matches (e.g. by ticker), so exact names take precedence over the kind priority
+        for exact in (True, False):
+            for entity_kind in allowed_kinds:
+                matches = [
+                    m for m in data.get(ZKILL_ENTITY_KINDS[entity_kind][0], [])
+                    if not exact or m["name"].lower() == text.lower()
+                ]
+                if matches:
+                    match = max(matches, key=lambda x: x["id"])
+                    return match["id"], entity_kind, match["name"]
+
+    raise ValueError(f"Could not find any {kind or 'character, corporation or alliance'} named {text}")
+
+
+async def resolve_zkill_entity(name, kind=None):
+    """Resolves a name or id of a character, corporation or alliance, detecting the kind if none is given.
+
+    Returns the id, kind, proper name and the base zKillboard api url, to which "kills/" or "losses/" can be appended.
+    """
+    entity_id, kind, proper_name = await find_zkill_entity(name, kind)
+    modifier = ZKILL_ENTITY_KINDS[kind][1]
+    return entity_id, kind, proper_name, f"https://zkillboard.com/api/{modifier}/{entity_id}/"
 
 
 async def get_hash(kill_id):

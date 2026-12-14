@@ -239,7 +239,7 @@ class KillbucketCog(commands.Cog):
     )
     @app_commands.describe(
         name="Name or ID of the character, corporation or alliance",
-        kind="What kind of entity the name belongs to (default: character)",
+        kind="Only needed if the name is ambiguous (default: character, then corporation, then alliance)",
         days="How many days to look back (default: character 180, corporation 30, alliance 14)",
         alltime="Look at all kills ever, instead of the last few days (slow!)",
     )
@@ -248,7 +248,7 @@ class KillbucketCog(commands.Cog):
             self,
             interaction: Interaction,
             name: str,
-            kind: Literal["character", "corporation", "alliance"] = "character",
+            kind: Optional[Literal["character", "corporation", "alliance"]] = None,
             days: Optional[app_commands.Range[int, 1, 3650]] = None,
             alltime: bool = False,
     ):
@@ -262,13 +262,13 @@ class KillbucketCog(commands.Cog):
         - For Mid Gang     10 - 29 pilots
         - For Blob              30 +      pilots
         """
-        group = kind != "character"
-
         try:
-            entity_id, url = await resolve_zkill_entity(name, kind)
+            entity_id, kind, name, url = await resolve_zkill_entity(name, kind)
         except ValueError:
-            await interaction.followup.send(f"I'm not sure which {kind} {name} is.")
+            await interaction.followup.send(f"I'm not sure who or what {name} is.")
             return
+
+        group = kind != "character"
 
         days = days or DEFAULT_DAYS[kind]
         until = datetime.now(UTC) - timedelta(days=days)
@@ -303,7 +303,7 @@ class KillbucketCog(commands.Cog):
     @slash_command_error_handler
     async def linkkb(self, interaction: Interaction, name: str):
         try:
-            entity_id, _ = await resolve_zkill_entity(name, "character")
+            entity_id, _, _, _ = await resolve_zkill_entity(name, "character")
         except ValueError:
             await interaction.followup.send('I\'m not sure who that is')
             return
